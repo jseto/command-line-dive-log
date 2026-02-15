@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
 import os
+import argparse
 import fitparse
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    # Fallback for older python or missing tzdata, though 3.12 has it.
+    # Might need `pip install tzdata` on Windows but user is on Linux.
+    ZoneInfo = None
+
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
 
@@ -65,7 +73,7 @@ def lookup_site_by_coords(lat, long):
 
 # --- Extraction Logic ---
 
-def process_fit_file(file_path):
+def process_fit_file(file_path, target_tz=None):
     try:
         fitfile = fitparse.FitFile(file_path)
         
@@ -82,6 +90,15 @@ def process_fit_file(file_path):
         start_time = get_val(session, 'start_time')
         if not start_time:
             return None
+
+        # Convert Timezone
+        # start_time is typically UTC (naive)
+        if start_time.tzinfo is None:
+            start_time = start_time.replace(tzinfo=timezone.utc)
+        
+        # Convert to target timezone (or system local if target_tz is None)
+        # Note: If target_tz is None, astimezone(None) converts to system local time.
+        start_time = start_time.astimezone(target_tz)
             
         # Basic Info
         dive_data = {
@@ -137,6 +154,17 @@ def process_fit_file(file_path):
             temp = get_val(record, 'temperature')
             
             if timestamp and depth is not None:
+                # We calculate offset relative to start_time.
+                # timestamp from fitparse is also naive UTC.
+                if timestamp.tzinfo is None:
+                    timestamp = timestamp.replace(tzinfo=timezone.utc)
+                
+                # We don't need to convert timestamp to local for offset calculation
+                # as long as both are aware and in same (or convertible) zones.
+                # But start_time is now converted. 
+                # Let's convert timestamp too to be safe/consistent, though offset shouldn't change.
+                timestamp = timestamp.astimezone(target_tz)
+
                 offset = (timestamp - start_time).total_seconds()
                 sample = {
                     'time_sec': offset,
@@ -153,54 +181,58 @@ def process_fit_file(file_path):
 
 # --- XML Generation ---
 
+def create_dive_element(parent, d):
+    dive_elem = ET.SubElement(parent, "dive")
+    dive_elem.set("date", d['date'])
+    dive_elem.set("time", d['time'])
+    if d['duration_sec']:
+        # Subsurface likes "mm:ss min"
+        minutes = int(d['duration_sec'] // 60)
+        seconds = int(d['duration_sec'] % 60)
+        dive_elem.set("duration", f"{minutes}:{seconds:02d} min")
+        
+    # Location
+    if d['location']:
+        loc = ET.SubElement(dive_elem, "location")
+        loc.text = d['location']
+        
+    # GPS
+    if d['lat'] is not None and d['long'] is not None:
+        gps = ET.SubElement(dive_elem, "gps")
+        gps.text = f"{d['lat']:.5f} {d['long']:.5f}"
+        
+    # Dive Computer / Profile
+    dc = ET.SubElement(dive_elem, "divecomputer", model="Suunto Ocean")
+    
+    # Summary stats inside DC
+    if d['max_depth']:
+        dc.set("max_depth", f"{d['max_depth']:.2f} m")
+    if d['mean_depth']:
+        dc.set("mean_depth", f"{d['mean_depth']:.2f} m")
+    if d['water_temp']:
+        # Subsurface uses attribute on dive or divecomputer? Usually divecomputer for water
+        ET.SubElement(dc, "temperature", water=f"{d['water_temp']:.1f} C")
+        
+    # Samples
+    for s in d['samples']:
+        # time in min:sec
+        mins = int(s['time_sec'] // 60)
+        secs = int(s['time_sec'] % 60)
+        time_str = f"{mins}:{secs:02d} min"
+        
+        attribs = {'time': time_str, 'depth': f"{s['depth']:.2f} m"}
+        if s['temp'] is not None:
+            attribs['temp'] = f"{s['temp']:.1f} C"
+            
+        ET.SubElement(dc, "sample", **attribs)
+    return dive_elem
+
 def generate_subsurface_xml(dives, output_file):
     root = ET.Element("divelog", program="subsurface", version="3")
     dives_elem = ET.SubElement(root, "dives")
     
     for d in dives:
-        dive_elem = ET.SubElement(dives_elem, "dive")
-        dive_elem.set("date", d['date'])
-        dive_elem.set("time", d['time'])
-        if d['duration_sec']:
-            # Subsurface likes "mm:ss min"
-            minutes = int(d['duration_sec'] // 60)
-            seconds = int(d['duration_sec'] % 60)
-            dive_elem.set("duration", f"{minutes}:{seconds:02d} min")
-            
-        # Location
-        if d['location']:
-            loc = ET.SubElement(dive_elem, "location")
-            loc.text = d['location']
-            
-        # GPS
-        if d['lat'] is not None and d['long'] is not None:
-            gps = ET.SubElement(dive_elem, "gps")
-            gps.text = f"{d['lat']:.5f} {d['long']:.5f}"
-            
-        # Dive Computer / Profile
-        dc = ET.SubElement(dive_elem, "divecomputer", model="Suunto Ocean")
-        
-        # Summary stats inside DC
-        if d['max_depth']:
-            dc.set("max_depth", f"{d['max_depth']:.2f} m")
-        if d['mean_depth']:
-            dc.set("mean_depth", f"{d['mean_depth']:.2f} m")
-        if d['water_temp']:
-            # Subsurface uses attribute on dive or divecomputer? Usually divecomputer for water
-            ET.SubElement(dc, "temperature", water=f"{d['water_temp']:.1f} C")
-            
-        # Samples
-        for s in d['samples']:
-            # time in min:sec
-            mins = int(s['time_sec'] // 60)
-            secs = int(s['time_sec'] % 60)
-            time_str = f"{mins}:{secs:02d} min"
-            
-            attribs = {'time': time_str, 'depth': f"{s['depth']:.2f} m"}
-            if s['temp'] is not None:
-                attribs['temp'] = f"{s['temp']:.1f} C"
-                
-            ET.SubElement(dc, "sample", **attribs)
+        create_dive_element(dives_elem, d)
 
     # Pretty print
     xmlstr = minidom.parseString(ET.tostring(root)).toprettyxml(indent="  ")
@@ -210,19 +242,104 @@ def generate_subsurface_xml(dives, output_file):
         
     print(f"Successfully generated {output_file} with {len(dives)} dives.")
 
+def get_last_dive_time(xml_file):
+    try:
+        tree = ET.parse(xml_file)
+        root = tree.getroot()
+        dives_elem = root.find("dives")
+        if dives_elem is None:
+            return None, None
+        
+        last_dt = None
+        for dive in dives_elem.findall("dive"):
+            date_str = dive.get("date")
+            time_str = dive.get("time")
+            if date_str and time_str:
+                try:
+                    dt = datetime.strptime(f"{date_str} {time_str}", "%Y-%m-%d %H:%M:%S")
+                    if last_dt is None or dt > last_dt:
+                        last_dt = dt
+                except ValueError:
+                    continue
+        return last_dt, tree
+    except Exception as e:
+        print(f"Error reading existing XML {xml_file}: {e}")
+        return None, None
+
 def main():
-    files = [f for f in os.listdir('.') if f.lower().endswith('.fit')]
+    parser = argparse.ArgumentParser(description="Convert FIT files to Subsurface XML.")
+    parser.add_argument("input_dir", nargs='?', default='.', help="Directory containing FIT files (default: current directory)")
+    parser.add_argument("-f", "--force", action="store_true", help="Force regeneration of all dives, ignoring existing file.")
+    parser.add_argument("--timezone", help="Timezone name (e.g. Asia/Bangkok). Default: System local time.")
+    args = parser.parse_args()
+
+    input_dir = args.input_dir
+    
+    if not os.path.isdir(input_dir):
+        print(f"Error: Directory '{input_dir}' not found.")
+        return
+
+    # Determine Target Timezone
+    target_tz = None
+    if args.timezone:
+        if ZoneInfo:
+            try:
+                target_tz = ZoneInfo(args.timezone)
+            except Exception as e:
+                print(f"Error: Invalid timezone '{args.timezone}': {e}")
+                return
+        else:
+            print("Error: 'zoneinfo' module not available. Cannot use named timezones.")
+            return
+    else:
+        # Default to local time. Check if we can/should warn or inform.
+        # process_fit_file defaults to astimezone(None) which is local.
+        print("Using system local time zone for dives. Use --timezone to override.")
+
+    output_file = os.path.join(input_dir, "subsurface_import.ssrf")
+    existing_tree = None
+    last_dive_dt = None
+
+    if os.path.exists(output_file) and not args.force:
+        print(f"Checking existing file '{output_file}' for incremental update...")
+        last_dive_dt, existing_tree = get_last_dive_time(output_file)
+        if last_dive_dt:
+            print(f"Last recorded dive: {last_dive_dt}")
+        else:
+            print("Could not determine last dive time. Will process all files.")
+
+    files = [f for f in os.listdir(input_dir) if f.lower().endswith('.fit')]
     files.sort()
     
-    print(f"Found {len(files)} FIT files. Parsing...")
+    print(f"Found {len(files)} FIT files in '{input_dir}'. Parsing...")
     
-    all_dives = []
+    new_dives = []
+    skipped_count = 0
+
     for f in files:
-        data = process_fit_file(f)
+        full_path = os.path.join(input_dir, f)
+        
+        data = process_fit_file(full_path, target_tz=target_tz)
+        
         if data:
-            all_dives.append(data)
+            # data['date'] and data['time'] are strings in target TZ
+            # We construct a naive object for comparison with XML data
+            dive_dt = datetime.strptime(f"{data['date']} {data['time']}", "%Y-%m-%d %H:%M:%S")
             
-    generate_subsurface_xml(all_dives, "subsurface_import.ssrf")
+            if last_dive_dt and dive_dt <= last_dive_dt:
+                skipped_count += 1
+                continue
+            
+            new_dives.append(data)
+
+    if not new_dives:
+        print(f"No new dives found. (Skipped {skipped_count} existing dives)")
+        return
+
+    # If we have new dives, we overwrite the output file with ONLY the new dives.
+    # This matches the requirement: "only create new dives from the last dive".
+    print(f"Writing {len(new_dives)} new dives to {output_file}...")
+    generate_subsurface_xml(new_dives, output_file)
 
 if __name__ == "__main__":
     main()
